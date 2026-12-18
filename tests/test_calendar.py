@@ -12,7 +12,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from PySide6.QtCore import QRect
+from PySide6.QtCore import QEvent, QPointF, QRect
+from PySide6.QtGui import QEnterEvent
 from PySide6.QtWidgets import QApplication
 import main
 
@@ -53,6 +54,136 @@ class CalendarTests(unittest.TestCase):
         self.window.save()
         self.assertEqual(json.loads(main.DATA.read_text(encoding='utf-8'))['events']['2026-11-08'], '提交')
         self.assertEqual(json.loads(main.DATA.with_suffix('.bak').read_text(encoding='utf-8'))['events']['2026-11-08'], '开会')
+
+    def test_mixed_photos_scroll_separately_and_restore(self):
+        from PySide6.QtCore import QPoint, Qt
+        from PySide6.QtGui import QImage, QWheelEvent
+        paths = []
+        for i, (width, height) in enumerate([(30, 50), (40, 40), (80, 45)] * 2):
+            path = str(Path(self.temp.name) / f'照片{i}.png')
+            image = QImage(width, height, QImage.Format.Format_RGB32)
+            image.fill(0x224477)
+            self.assertTrue(image.save(path))
+            paths.append(path)
+        window = self.window
+        window.resize(700, 620)
+        window.show()
+        with patch.object(main.QFileDialog, 'getOpenFileNames', return_value=(paths, '')):
+            window.photo_button.click()
+        self.app.processEvents()
+        for i, album in enumerate(window.albums):
+            self.assertTrue(album.isVisible())
+            self.assertEqual(album.paths, paths[i::3])
+            before = [a.index for a in window.albums]
+            event = QWheelEvent(QPoint(), QPoint(), QPoint(), QPoint(0, -120),
+                                Qt.NoButton, Qt.NoModifier, Qt.ScrollUpdate, False)
+            self.app.sendEvent(album, event)
+            before[i] = 1
+            self.assertEqual([a.index for a in window.albums], before)
+        self.assertEqual(window.size().toTuple(), (700, 620))
+        window.switch_theme()
+        self.assertTrue(all(a.isHidden() for a in window.albums))
+        self.assertTrue(window.photo_button.isHidden())
+        window.switch_theme()
+        with patch.object(main.GlassCalendar, 'setup_tray'):
+            restored = main.GlassCalendar()
+        restored.timer.stop()
+        self.assertEqual([a.paths for a in restored.albums], [paths[i::3] for i in range(3)])
+        restored.deleteLater()
+        window.set_photos([paths[0]])
+        self.app.processEvents()
+        self.assertEqual([a.isVisible() for a in window.albums], [True, False, False])
+        window.set_photos([])
+        self.assertNotIn('photos', main.read_data(main.DATA)['settings'])
+        self.assertTrue(all(Path(path).exists() for path in paths))
+
+    def test_schedule_hover_wraps_without_moving_grid(self):
+        from PySide6.QtTest import QTest
+        self.addCleanup(self.window.hide)
+        self.window.resize(700, 620)
+        self.window.show()
+        self.app.processEvents()
+        empty = self.window.grid.itemAtPosition(2, 3).widget()
+        self.app.sendEvent(empty, QEnterEvent(QPointF(), QPointF(), QPointF()))
+        self.assertIsNone(empty.graphicsEffect())
+        for col in (0, 6):
+            cell = self.window.grid.itemAtPosition(2, col).widget()
+            geometry = cell.geometry()
+            cell.note = '上午整理材料，下午完成报告。' * 5 + '\n' + 'X' * 80
+            self.app.sendEvent(cell, QEnterEvent(QPointF(), QPointF(), QPointF()))
+            QTest.qWait(230)
+            details = cell.graphicsEffect()
+            bounds = details.boundingRect().translated(cell.pos())
+            self.assertTrue(self.window.rect().contains(bounds.toAlignedRect()))
+            self.assertGreater(bounds.width(), cell.width()*2)
+            self.assertGreater(bounds.height(), cell.height())
+            self.assertEqual(details.max_scroll, 0)
+            self.assertEqual(cell.geometry(), geometry)
+            self.assertEqual(self.window.grab().toImage().pixelColor(cell.geometry().center()).alpha(), 255)
+            self.app.sendEvent(cell, QEvent(QEvent.Type.Leave))
+
+    def test_schedule_hover_scrolls_to_end_and_resets(self):
+        from PySide6.QtGui import QWheelEvent
+        from PySide6.QtCore import Qt
+        self.addCleanup(self.window.hide)
+        self.window.show()
+        self.app.processEvents()
+        cell = self.window.grid.itemAtPosition(1, 0).widget()
+        cell.note = '第一行\n' * 100 + '最后一行'
+        self.app.sendEvent(cell, QEnterEvent(QPointF(), QPointF(), QPointF()))
+        details = cell.graphicsEffect()
+        self.assertGreater(details.max_scroll, 0)
+        event = QWheelEvent(QPointF(), QPointF(), main.QPoint(), main.QPoint(0, -12000),
+                            Qt.NoButton, Qt.NoModifier, Qt.ScrollUpdate, False)
+        self.app.sendEvent(cell, event)
+        self.assertEqual(details.scroll, details.max_scroll)
+        self.app.sendEvent(cell, QEvent(QEvent.Type.Leave))
+        self.app.sendEvent(cell, QEnterEvent(QPointF(), QPointF(), QPointF()))
+        self.assertEqual(details.scroll, 0)
+
+    def test_hover_sweep_restores_original_drawing(self):
+        from PySide6.QtTest import QTest
+        self.addCleanup(self.window.hide)
+        self.window.show()
+        self.app.processEvents()
+        for col in range(7):
+            self.window.grid.itemAtPosition(2, col).widget().note = "日程内容"
+        before = self.window.grab().toImage()
+        for col in range(7):
+            cell = self.window.grid.itemAtPosition(2, col).widget()
+            self.app.sendEvent(cell, QEnterEvent(QPointF(), QPointF(), QPointF()))
+            QTest.qWait(45)
+            self.app.sendEvent(cell, QEvent(QEvent.Type.Leave))
+        QTest.qWait(250)
+        self.assertEqual(before, self.window.grab().toImage())
+
+    def test_film_hover_scrolls_and_pauses(self):
+        from PySide6.QtTest import QTest
+        from PySide6.QtGui import QImage
+        paths = []
+        for i in range(2):
+            path = str(Path(self.temp.name) / f'film{i}.png')
+            frame = QImage(64, 36, QImage.Format.Format_RGB32)
+            frame.fill(0x113355 + i)
+            self.assertTrue(frame.save(path))
+            paths.append(path)
+        self.window.set_photos(paths)
+        self.window.show()
+        self.app.processEvents()
+        film = self.window.albums[2]
+        self.app.sendEvent(film, QEnterEvent(QPointF(), QPointF(), QPointF()))
+        QTest.qWait(180)
+        self.assertGreater(film.offset, 0)
+        self.app.sendEvent(film, QEvent(QEvent.Type.Leave))
+        self.app.processEvents()
+        paused = film.offset
+        QTest.qWait(100)
+        self.assertEqual(film.offset, paused)
+        self.app.sendEvent(film, QEnterEvent(QPointF(), QPointF(), QPointF()))
+        QTest.qWait(100)
+        self.assertGreater(film.offset, paused)
+        self.window.hide()
+        self.assertFalse(film.scroll_timer.isActive())
 
     def test_theme_switch_persists_without_changing_calendar_data(self):
         self.assertEqual(self.window.theme, 'glass')

@@ -11,12 +11,13 @@ import uuid
 from datetime import date, datetime
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QPoint, QRect, QRectF, QTimer, QDateTime, QLockFile
-from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen, QFont, QFontDatabase, QLinearGradient, QBrush, QIcon, QPixmap, QAction
+from PySide6.QtCore import Qt, QPoint, QRect, QRectF, QTimer, QDateTime, QLockFile, QVariantAnimation, QEasingCurve
+from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen, QFont, QFontMetricsF, QFontDatabase, QLinearGradient, QBrush, QIcon, QPixmap, QAction
 from PySide6.QtWidgets import (QApplication, QWidget, QVBoxLayout, QHBoxLayout, QLabel,
-    QPushButton, QGridLayout, QInputDialog, QCheckBox, QScrollArea, QSizePolicy,
-    QSystemTrayIcon, QMenu, QDialog, QDialogButtonBox, QLineEdit, QDateTimeEdit, QFormLayout, QSizeGrip, QMessageBox, QPlainTextEdit, QButtonGroup, QStyle, QStyleOptionButton)
+    QPushButton, QGridLayout, QFileDialog, QInputDialog, QCheckBox, QScrollArea, QSizePolicy,
+    QSystemTrayIcon, QMenu, QDialog, QDialogButtonBox, QLineEdit, QDateTimeEdit, QFormLayout, QSizeGrip, QGraphicsEffect, QMessageBox, QPlainTextEdit, QButtonGroup, QStyle, QStyleOptionButton)
 from glass_refraction import DesktopRim, glass_radius
+from photo_album import Album, group_photos, load_photo
 
 LEGACY_DATA = Path(os.getenv('APPDATA', str(Path.home()))) / 'GlassCalendar' / 'data.json'
 DATA = Path.home() / 'GlassCalendar' / 'data.json'
@@ -61,6 +62,9 @@ def read_data(path):
     for key, kind in [('events', dict), ('marks', dict), ('todos', list), ('goals', list), ('settings', dict)]:
         if key in data and not isinstance(data[key], kind):
             raise ValueError(f'数据字段 {key} 格式无效')
+    photos = data.get('settings', {}).get('photos', [])
+    if not isinstance(photos, list) or not all(isinstance(path, str) for path in photos):
+        raise ValueError('照片路径格式无效')
     return data
 
 
@@ -218,18 +222,127 @@ class DayDialog(QDialog):
         return self.notes.toPlainText().strip(), {'circle': self.circle.isChecked(), 'fill': self.fill.isChecked(), 'color': self.colors.checkedButton().property('markColor')}
 
 
+class DayDetails(QGraphicsEffect):
+    wrap = Qt.TextFlag.TextWordWrap | Qt.TextFlag.TextWrapAnywhere | Qt.TextFlag.TextExpandTabs
+
+    def __init__(self, cell):
+        super().__init__(cell)
+        self.font = QFont('Microsoft YaHei UI', 12)
+        self.scroll = 0
+        self.animation = QVariantAnimation(self)
+        self.animation.setDuration(180)
+        self.animation.setStartValue(0.0)
+        self.animation.setEndValue(1.0)
+        self.animation.setEasingCurve(QEasingCurve.Type.InOutCubic)
+        self.animation.valueChanged.connect(self.update)
+        self.measure()
+
+    def measure(self):
+        cell = self.parent()
+        window = cell.parentWidget()
+        metrics = QFontMetricsF(self.font, cell)
+        natural = max(metrics.horizontalAdvance(line) for line in cell.note.split('\n'))
+        width = min(window.width()-56, 380, max(160, natural+2))
+        box = metrics.boundingRect(QRectF(0, 0, width, 0), self.wrap, cell.note)
+        self.text_height = int(box.height()) + 2
+        self.width = max(cell.width(), width + 40)
+        self.height = max(cell.height(), min(window.height()-32, self.text_height+64))
+        self.max_scroll = max(0, self.text_height - (self.height-64))
+        self.scroll = min(self.scroll, self.max_scroll)
+        self.updateBoundingRect()
+
+    def boundingRectFor(self, rect):
+        cell = self.parent()
+        window = cell.parentWidget()
+        dw, dh = self.width - rect.width(), self.height - rect.height()
+        dx = max(8-cell.x(), min(-dw/2, window.width()-8-cell.x()-self.width))
+        dy = max(8-cell.y(), min(-dh/2, window.height()-8-cell.y()-self.height))
+        return rect.adjusted(dx, dy, dx+dw, dy+dh)
+
+    def draw(self, painter):
+        cell = self.parent()
+        progress = self.animation.currentValue()
+        if not progress:
+            cell.paint_day(painter)
+            return
+        source = self.sourceBoundingRect()
+        target = self.boundingRectFor(source)
+        # Animate the panel edges only. Keep the text laid out at its final width.
+        rect = QRectF(target.topLeft()*progress, source.size() + (target.size()-source.size())*progress)
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        shape = QPainterPath()
+        shape.addRoundedRect(rect, 14, 14)
+        glass = QLinearGradient(rect.topLeft(), rect.bottomRight())
+        glass.setColorAt(0, QColor('#415d76'))
+        glass.setColorAt(1, QColor('#223448'))
+        painter.fillPath(shape, glass)
+        painter.setClipPath(shape)
+        painter.translate(rect.topLeft())
+        painter.setFont(QFont(HAND_FONT, 14, QFont.Weight.Bold))
+        painter.setPen(QColor('#ffe59a'))
+        day = cell.day
+        painter.drawText(QRectF(18, 10, self.width-36, 28), Qt.AlignmentFlag.AlignVCenter,
+                         f'{day.month}月{day.day}日  周{"一二三四五六日"[day.weekday()]}')
+        visible = self.height-64
+        if self.max_scroll:
+            thumb = max(20, visible*visible/self.text_height)
+            top = 46 + (visible-thumb)*self.scroll/self.max_scroll
+            painter.fillRect(QRectF(self.width-10, top, 3, thumb), QColor('#b6cbda'))
+        painter.setClipRect(QRectF(18, 46, self.width-36, visible), Qt.ClipOperation.IntersectClip)
+        painter.setFont(self.font)
+        painter.setPen(QColor('#fffdf5'))
+        painter.drawText(QRectF(18, 46-self.scroll, self.width-40, self.text_height), self.wrap, cell.note)
+        painter.restore()
+
+
 class DayButton(QPushButton):
     def __init__(self, day, current_month, text, mark, parent=None, theme='glass'):
         super().__init__(parent)
         self.day, self.current_month, self.note, self.mark = day, current_month, text, mark or {}
         self.theme = theme
         self.setAccessibleName(day.isoformat() + (' ' + text if text else ''))
-        self.setToolTip(text or '点击添加日程或标记')
+        if theme == 'brooklyn': self.setToolTip(text or '点击添加日程或标记')
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
 
+    def enterEvent(self, event):
+        super().enterEvent(event)
+        if self.theme == 'glass' and self.note:
+            self.raise_()
+            if not self.graphicsEffect():
+                self.setGraphicsEffect(DayDetails(self))
+            self.graphicsEffect().scroll = 0
+            animation = self.graphicsEffect().animation
+            animation.setDirection(QVariantAnimation.Direction.Forward)
+            animation.start()
+
+    def leaveEvent(self, event):
+        super().leaveEvent(event)
+        if self.graphicsEffect():
+            animation = self.graphicsEffect().animation
+            animation.setDirection(QVariantAnimation.Direction.Backward)
+            animation.start()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self.graphicsEffect(): self.graphicsEffect().measure()
+
+    def wheelEvent(self, event):
+        details = self.graphicsEffect()
+        if details and details.max_scroll:
+            delta = event.pixelDelta().y() or event.angleDelta().y()/2
+            details.scroll = max(0, min(details.max_scroll, details.scroll-delta))
+            details.update()
+            event.accept()
+        else:
+            super().wheelEvent(event)
+
     def paintEvent(self, event):
-        p = QPainter(self); p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        self.paint_day(QPainter(self))
+
+    def paint_day(self, p):
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
         area = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
         color = QColor(self.mark.get('color', MARK_COLORS[0][1]))
         if not color.isValid(): color = QColor(MARK_COLORS[0][1])
@@ -237,7 +350,7 @@ class DayButton(QPushButton):
         if self.mark.get('fill'):
             brush = marker_brush(variant, color)
             if not brush.isNull():
-                p.save(); p.setClipRect(area.adjusted(2, 2, -2, -2))
+                p.save(); p.setClipRect(area.adjusted(2, 2, -2, -2), Qt.ClipOperation.IntersectClip)
                 p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
                 p.drawPixmap(area, brush, QRectF(brush.rect()))
                 p.restore()
@@ -578,6 +691,59 @@ class GlassCalendar(QWidget):
         self.refresh()
         self.update()
 
+    def photo_menu(self):
+        paths = self.data.get('settings', {}).get('photos', [])
+        if paths:
+            menu = QMenu(self)
+            menu.addAction('添加照片…')
+            replace = menu.addAction('重新选择…')
+            clear = menu.addAction('清空相册（保留原图）')
+            action = menu.exec(self.photo_button.mapToGlobal(self.photo_button.rect().bottomLeft()))
+            menu.deleteLater()
+            if action == clear:
+                self.set_photos([])
+                return
+            if action is None: return
+            if action == replace: paths = []
+        selected, _ = QFileDialog.getOpenFileNames(self, '选择照片，可多选', '',
+                                                    '照片 (*.jpg *.jpeg *.png *.webp *.bmp)')
+        if selected:
+            self.set_photos(list(dict.fromkeys(paths + selected)))
+
+    def set_photos(self, paths):
+        settings = self.data.setdefault('settings', {})
+        if paths:
+            settings['photos'] = paths
+        else:
+            settings.pop('photos', None)
+        load_photo.cache_clear()
+        self.show_photos()
+        self.save()
+
+    def show_photos(self):
+        glass = self.theme == 'glass'
+        self.photo_button.setVisible(glass)
+        groups, unreadable = group_photos(self.data.get('settings', {}).get('photos', []) if glass else [])
+        self.photo_button.setText(f'照片 ({len(unreadable)} 张失效)' if unreadable else '照片')
+        self.photo_button.setToolTip('无法读取：\n' + '\n'.join(unreadable) if unreadable else
+                                     '选择本地照片，按方向分组。在照片上滚动可单独切换')
+        # Only wrap the calendar in a side-by-side layout while a portrait is visible.
+        root = self.root_layout
+        if bool(groups[0]) != (self.middle.parent() is root):
+            sections = (self.nav_layout, self.weekdays_layout, self.grid)
+            if groups[0]:
+                for section in sections:
+                    root.removeItem(section)
+                    self.month_column.addLayout(section, int(section is self.grid))
+                root.insertLayout(2, self.middle, 6)
+            else:
+                root.removeItem(self.middle)
+                for i, section in enumerate(sections, 2):
+                    self.month_column.removeItem(section)
+                    root.insertLayout(i, section, 5 if section is self.grid else 0)
+        for album, paths in zip(self.albums, groups):
+            album.set_paths(paths)
+
     def apply_theme(self):
         brooklyn = self.theme == 'brooklyn'
         self.theme_button.setText('风格  ▾' if brooklyn else '风格')
@@ -587,6 +753,7 @@ class GlassCalendar(QWidget):
         self.title_label.setVisible(not brooklyn)
         self.brooklyn_header.setVisible(brooklyn)
         self.sparkles.setVisible(not brooklyn)
+        self.show_photos()
         for button in (self.pin_button, self.start_button, self.minimize_button, self.close_button):
             button.setVisible(not brooklyn)
         self.root_layout.setContentsMargins(int(self.width() * .052) if brooklyn else 27, 17, int(self.width() * .03) if brooklyn else 27, 19)
@@ -711,6 +878,7 @@ class GlassCalendar(QWidget):
         self.brooklyn_header = BrooklynHeader(self.brooklyn_header_art)
         self.sparkles = doodle_accent()
         top.addWidget(self.title_label); top.addWidget(self.sparkles); top.addWidget(self.brooklyn_header); top.addStretch()
+        self.photo_button = self.button('照片', self.photo_menu); top.addWidget(self.photo_button)
         self.theme_button = self.button('风格', self.switch_theme); self.theme_button.setCheckable(True); top.addWidget(self.theme_button)
         fixed = self.data.get('settings', {}).get('fixed', False)
         self.pin_button = self.button('已固定' if fixed else '固定', lambda: None); self.pin_button.setCheckable(True); self.pin_button.setChecked(fixed)
@@ -721,6 +889,14 @@ class GlassCalendar(QWidget):
         self.minimize_button = self.button('—', self.showMinimized); top.addWidget(self.minimize_button)
         self.close_button = self.button('×', self.close); top.addWidget(self.close_button)
         root.addLayout(top)
+        self.albums = [Album([], mode) for mode in range(3)]
+        portrait, square, film = self.albums
+        root.addWidget(film, 2)
+        self.middle = QHBoxLayout(); self.middle.setSpacing(12)
+        portrait.setParent(self)
+        self.middle.addWidget(portrait, 1)
+        self.month_column = QVBoxLayout()
+        self.middle.addLayout(self.month_column, 2)
         nav = QHBoxLayout(); self.nav_layout = nav
         self.month_label = QLabel(); self.month_label.setStyleSheet('font-size: 30px; font-weight: 700;')
         nav.addWidget(self.month_label); nav.addSpacing(10)
@@ -738,6 +914,7 @@ class GlassCalendar(QWidget):
         bottom = QHBoxLayout(); self.bottom_layout = bottom; bottom.setSpacing(10)
         self.todo_layout = self.section(bottom, '待办事项', 'todos', '#fff0ba')
         self.goal_layout = self.section(bottom, '我的目标', 'goals', '#d2f3e9')
+        bottom.addWidget(square, 4)
         bottom.setStretch(0, 4); bottom.setStretch(1, 5)
         root.addSpacing(0); self.bottom_gap = root.itemAt(root.count() - 1).spacerItem()
         root.addLayout(bottom, 3)
